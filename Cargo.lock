@@ -276,22 +276,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "hyperdim-crypt"
-version = "0.3.0"
-dependencies = [
- "chacha20poly1305",
- "clap",
- "hkdf",
- "ml-kem",
- "rand",
- "sha2",
- "subtle",
- "thiserror",
- "x25519-dalek",
- "zeroize",
-]
-
-[[package]]
 name = "inout"
 version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -305,6 +289,22 @@ name = "is_terminal_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
+
+[[package]]
+name = "kage"
+version = "0.3.0"
+dependencies = [
+ "chacha20poly1305",
+ "clap",
+ "hkdf",
+ "ml-kem",
+ "rand",
+ "sha2",
+ "subtle",
+ "thiserror",
+ "x25519-dalek",
+ "zeroize",
+]
 
 [[package]]
 name = "keccak"

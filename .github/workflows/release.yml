@@ -1,0 +1,134 @@
+name: Release Cross-Platform Binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release-Tag (z. B. v0.3.0)"
+        required: true
+        default: "v0.3.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.artifact }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact: kage-windows-x86_64
+            archive_ext: zip
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            artifact: kage-macos-aarch64
+            archive_ext: tar.gz
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            artifact: kage-macos-x86_64
+            archive_ext: tar.gz
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            artifact: kage-linux-x86_64
+            archive_ext: tar.gz
+            apt_pkg: musl-tools
+          - os: ubuntu-latest
+            target: aarch64-unknown-linux-gnu
+            artifact: kage-linux-aarch64
+            archive_ext: tar.gz
+            apt_pkg: gcc-aarch64-linux-gnu
+            linker: aarch64-linux-gnu-gcc
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux cross-toolchain packages
+        if: matrix.apt_pkg != ''
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ${{ matrix.apt_pkg }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build release binary
+        shell: bash
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: ${{ matrix.linker }}
+        run: |
+          cargo build --release --locked --bin kage --target ${{ matrix.target }}
+
+      - name: Smoke-test native binary --help
+        if: matrix.linker == '' && matrix.target != 'x86_64-apple-darwin'
+        shell: bash
+        run: |
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            ./target/${{ matrix.target }}/release/kage.exe --help
+          else
+            ./target/${{ matrix.target }}/release/kage --help
+          fi
+
+      - name: Package archive (Unix tar.gz)
+        if: matrix.archive_ext == 'tar.gz'
+        shell: bash
+        run: |
+          mkdir -p staging/${{ matrix.artifact }}
+          cp target/${{ matrix.target }}/release/kage staging/${{ matrix.artifact }}/
+          cp README.md LICENSE-MIT LICENSE-APACHE staging/${{ matrix.artifact }}/
+          tar -C staging -czf ${{ matrix.artifact }}.tar.gz ${{ matrix.artifact }}
+
+      - name: Package archive (Windows zip)
+        if: matrix.archive_ext == 'zip'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "staging/${{ matrix.artifact }}" | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/kage.exe" "staging/${{ matrix.artifact }}/"
+          Copy-Item "README.md", "LICENSE-MIT", "LICENSE-APACHE" "staging/${{ matrix.artifact }}/"
+          Compress-Archive -Path "staging/${{ matrix.artifact }}" -DestinationPath "${{ matrix.artifact }}.zip" -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.artifact }}.${{ matrix.archive_ext }}
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd artifacts
+          sha256sum kage-* | tee SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
+        run: |
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" artifacts/* --clobber
+          else
+            gh release create "$TAG_NAME" artifacts/* \
+              --title "KAGE $TAG_NAME – Cross-Platform Quantum-Resistant CLI (Windows, macOS, Linux)" \
+              --generate-notes
+          fi

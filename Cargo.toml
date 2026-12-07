@@ -1,16 +1,20 @@
 [package]
-name = "hyperdim-crypt"
+name = "kage"
 version = "0.3.0"
 edition = "2021"
-description = "Hybride, quantenresistente Verschlüsselung mit gehärteter V-KAGE-Hyperdimension (Constant-Time, Stateful Pad, P=NP-Schutzschild)"
+description = "KAGE – Mehrdimensionale, quantenresistente CLI-Verschlüsselung mit eigener V-KAGE-v2-Hyperdimension (P=NP-Schutzschild + ML-KEM-768 + X25519)"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/SWFDtf/kage"
+readme = "README.md"
+keywords = ["cryptography", "post-quantum", "ml-kem", "encryption", "cli"]
+categories = ["command-line-utilities", "cryptography"]
 
 [lib]
 name = "hyperdim_crypt"
 path = "src/lib.rs"
 
 [[bin]]
-name = "hdx"
+name = "kage"
 path = "src/main.rs"
 
 [dependencies]
@@ -28,3 +32,4 @@ thiserror = "1"
 [profile.release]
 lto = true
 codegen-units = 1
+strip = true

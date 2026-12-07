@@ -1,14 +1,71 @@
-# hyperdim-crypt (`hdx` + `V-KAGE v2`) 🔐🌌
+# KAGE (`kage`) 🔐🌌
 
-Mehrdimensionale, **quantenresistente** und **seitenkanalgehärtete** Verschlüsselung in Rust –
-erweitert um die eigenständig entwickelte, nicht-öffentliche Hyper-Schicht **V-KAGE v2**
-(*Verschränkte Kaskadierte All-or-Nothing Gitter-Entropie*) mit zustandsbehaftetem
-Two-Time-Pad-Schutz, Constant-Time-Ausführung und mehrstufiger Verteidigung selbst für den
-hypothetischen Fall **`P = NP`**.
+[![CI](https://github.com/SWFDtf/kage/actions/workflows/ci.yml/badge.svg)](https://github.com/SWFDtf/kage/actions/workflows/ci.yml)
+[![Release](https://github.com/SWFDtf/kage/actions/workflows/release.yml/badge.svg)](https://github.com/SWFDtf/kage/releases)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
+
+**KAGE** ist ein plattformübergreifendes (**Windows, macOS, Linux**), mehrdimensionales, **quantenresistentes** Verschlüsselungs-CLI in reinem, `#![forbid(unsafe_code)]`-gehärtetem Rust.
+
+Es kombiniert standardisierte Post-Quanten-Kryptographie (**ML-KEM-768 / FIPS 203** + **X25519** + **XChaCha20-Poly1305**) mit der komplett eigenständig entwickelten, seitenkanalgehärteten Hyper-Schicht **V-KAGE v2** (*Verschränkte Kaskadierte All-or-Nothing Gitter-Entropie*), die durch flaschenhalsfreie One-Time-Pad-Äquivokation und eine 64-KiB-Superkonzentrator-Arena selbst gegen ein hypothetisches **`P = NP`**-Orakel verteidigt.
 
 ---
 
-## Die 3-Dimensionen-Architektur
+## 📦 Installation (Windows, macOS & Linux)
+
+### 1. Fertige Binaries (GitHub Releases)
+
+Auf der [**Releases-Seite**](https://github.com/SWFDtf/kage/releases) stehen vorkompilierte, statisch bzw. nativ optimierte Pakete bereit:
+
+| Plattform | Architektur | Archiv |
+|---|---|---|
+| **Windows** | x86_64 (`kage.exe`) | `kage-windows-x86_64.zip` |
+| **macOS** | Apple Silicon (M1–M4, ARM64) | `kage-macos-aarch64.tar.gz` |
+| **macOS** | Intel (x86_64) | `kage-macos-x86_64.tar.gz` |
+| **Linux** | x86_64 (statisch, `musl`) | `kage-linux-x86_64.tar.gz` |
+| **Linux** | ARM64 (`aarch64`) | `kage-linux-aarch64.tar.gz` |
+
+### 2. Über Cargo aus dem Quellcode installieren
+
+```bash
+cargo install --git https://github.com/SWFDtf/kage
+kage --help
+```
+
+---
+
+## 🚀 Schnellstart & `--help`
+
+```bash
+# Ausführliche Hilfe & Beispiele anzeigen
+kage --help
+kage encrypt --help
+kage vkage-keygen --help
+
+# 1) Hybrides Post-Quanten-Schlüsselpaar + P=NP-Hyperschlüssel erzeugen
+kage keygen -o alice
+kage vkage-keygen -o shield.vkage --for-file geheim.pdf --strict-shannon
+
+# 2) Volle 3-Dimensionen-Verschlüsselung (V-KAGE außen + Hybrid-PQ + V-KAGE innen)
+kage encrypt -t alice.pub --vkage shield.vkage -i geheim.pdf -o geheim.kage
+kage decrypt -k alice.sec --vkage shield.vkage --replay-log rx.log -i geheim.kage -o offen.pdf
+
+# 3) Reine Public-Key-Kaskade (ML-KEM-768 + X25519 + XChaCha20 + inneres V-KAGE)
+kage encrypt -t alice.pub -i nachricht.txt -o nachricht.kage
+kage decrypt -k alice.sec -i nachricht.kage -o nachricht_offen.txt
+
+# 4) Reine V-KAGE-v2-Verschlüsselung (mit Forward-Secrecy-Pad-Burning auf Senderseite)
+cp shield.vkage sender.vkage
+kage vkage-encrypt -k sender.vkage --burn-used-pad -i geheim.txt -o geheim.vk
+kage vkage-decrypt -k shield.vkage --replay-log rx.log -i geheim.vk -o offen.txt
+
+# 5) Fingerabdruck & verbleibendes Shannon-Pad prüfen
+kage fingerprint alice.pub
+kage fingerprint shield.vkage
+```
+
+---
+
+## 🌌 Die 3-Dimensionen-Architektur
 
 ```text
 ┌────────────────────────────────────────────────────────────────────────────┐
@@ -25,79 +82,33 @@ hypothetischen Fall **`P = NP`**.
 └────────────────────────────────────────────────────────────────────────────┘
 ```
 
----
+### Zentrale Sicherheitsmerkmale von **V-KAGE v2** ([`src/vkage.rs`](src/vkage.rs))
 
-## Sicherheits- und Produktions-Härtungen in **V-KAGE v2**
-
-1. **Automatische Zustandsfortschreibung & Two-Time-Pad-Schutz:**
-   - Jede `.vkage`-Schlüsseldatei (`VKAGEK` v2) speichert `generation`, `pad_cursor`,
-     `burned_up_to`, Policy-Flags und eine **128-Bit-Selbstintegritäts-Prüfsumme**.
-   - Beim Verschlüsseln reserviert [`encrypt_stateful`](src/vkage.rs) ein frisches, disjunktes
-     Pad-Intervall `[pad_offset .. pad_offset + 32 + body_len]` (**32 Byte** exklusiv für die
-     One-Time-Tag-Maske + **`body_len` Byte** exklusiv für den Chiffretext) und schreibt den
-     neuen Zustand im CLI **atomar** (Temp-Datei + `fsync` + `rename`, Rechte `0600`) zurück.
-   - Optionaler `--strict-shannon`-Modus bricht mit `VkageError::PadExhausted` ab, sobald das
-     unverbrauchte One-Time-Pad erschöpft ist.
-   - Optionaler `--burn-on-encrypt` / `--burn-used-pad`-Modus überschreibt verbrauchte Pad-Bytes
-     sofort physisch mit Nullen (**Forward Secrecy** auf der Sender-Kopie).
-   - Empfängerseitiger Replay-Schutz über [`ReplayTracker`](src/vkage.rs) bzw. `--replay-log`.
-
-2. **Strikte Subkey-Trennung (Unabhängige 1024-Bit-Wurzeln für Enc & MAC):**
-   - Das 256-Byte-Kernmaterial ist physisch halbiert in `enc_root[0..128]` (nur Arena, Keystream,
-     AONT) und `mac_root[128..256]` (nur Carter-Wegman-$M_{127}^2$ und Tesserakt-MAC) und wird
-     zusätzlich über domänengetrennte KDF-Labels pro `(nonce, generation, pad_offset)` expandiert.
-
-3. **Side-Channel- & Memory-Hygiene (`ZeroizeOnDrop` + `subtle` + Constant-Time-Arena):**
-   - `#![forbid(unsafe_code)]` im gesamten Crate.
-   - [`VkageKey`](src/vkage.rs) (mit redigiertem `Debug`-Output), Subkey-Strukturen und die
-     64-KiB-Arena implementieren `Zeroize` und `ZeroizeOnDrop`.
-   - Alle Tag- und Checksummen-Vergleiche laufen in konstanter Zeit über `subtle::ConstantTimeEq`;
-     Körper-Normalisierungen nutzen `subtle::ConditionallySelectable` ohne geheime Branches.
-   - **Cache-Timing-freie 64-KiB-Hyperarena:** Statt geheimnisabhängiger Array-Indizes führt
-     V-KAGE v2 deterministische **9D-Superkonzentrator-Butterfly-Sweeps** über alle 512 Tesserakte
-     aus und wählt Pfade ausschließlich über verzweigungsfreie bitweise Register-Multiplexer –
-     null Cache-Line-Lecks bei voller `524.288`-Bit-Schaltkreisbreite gegen `NP`-Schaltkreisfaltung.
-
-4. **4-Wege-Parallelisierung & 100 % Panic-Freiheit + Fuzzing:**
-   - **4-Way Superscalar ILP** sowohl in der bidirektionalen AONT (4 gekoppelte Duplex-Streifen)
-     als auch im Counter-Hyperstream (`4 × 64 = 256` Byte pro Batch).
-   - **Null** `.unwrap()` oder `.expect()` im gesamten Produktionscode von [`src/vkage.rs`](src/vkage.rs)
-     und [`src/lib.rs`](src/lib.rs); präzises `thiserror`-Enum [`VkageError`](src/vkage.rs) mit
-     strikter Magic-, Versions-, Flag-, Ausrichtungs- und Längenpräfix-Prüfung (`checked_add`).
-   - Integrierte **kryptanalytische Selbsttests** (differentielles SAC/BIC, lineare Walsh-Bias-Analyse,
-     algebraische 6D-Cube-Ableitung, konstruktiver `P = NP`-Äquivokationsbeweis) sowie
-     `cargo-fuzz`-Target in [`fuzz/`](fuzz/fuzz_targets/fuzz_vkage_and_hdx.rs) und 10.000-Iterationen-Fuzz-Regression
-     in [`tests/fuzz_regression.rs`](tests/fuzz_regression.rs).
+1. **Flaschenhalsfreie Shannon-Äquivokation gegen `P = NP` (`I(M; C) = 0`) + Zustandsfortschreibung:**
+   - Ein `.vkage`-Hyperschlüssel presst sein Pad **nicht** durch einen 256-Bit-Hash. Pro Nachricht reserviert `encrypt_stateful` automatisch ein frisches, disjunktes Pad-Intervall (`32` Byte One-Time-Tag-Maske + `body_len` Byte Chiffretext-Pad) und schreibt `generation` sowie `pad_cursor` atomar in der `.vkage`-Datei fort (**automatischer Two-Time-Pad-Schutz**).
+   - Im Shannon-Regime (`--for-file` / `--strict-shannon`) existiert zum selben Chiffretext für **jeden** denkbaren Alternativ-Klartext ein gleichwahrscheinlicher, 100 % gültiger Schlüsselzeuge (konstruktiv bewiesen im Unit-Test `shannon_p_eq_np_equivocation_proof`).
+2. **Cache-Timing-freie 64-KiB-Superkonzentrator-Arena (Constant-Time):**
+   - Deterministische **9D-Butterfly-Sweeps** über alle 512 Tesserakte (`64 KiB` = $2^{13}$ `u64`-Knoten) mit verzweigungsfreien bitweisen Register-Multiplexern verhindern Cache-Line-Side-Channels und zwingen Boolesche `NP`-Schaltkreise dennoch zur vollen `524.288`-Bit-Breite.
+3. **1024-Bit-4D-Tesserakt & Unabhängiger Dual-MAC über $M_{127} = 2^{127} - 1$:**
+   - Exakt bijektive 4D-Hyperwürfel-Runde über drei inkompatible Algebren ($\mathbb{Z}_{2^{64}}$, $\mathbb{F}_2^{64}$-Toffoli, ungerade Multiplikation in $\mathbb{Z}_{2^{64}}^\times$) + 4D-Galois-Rotation $t^4 + t + 1$ (geprüft auf SAC/BIC, linearen Walsh-Bias und 6D-Cube-Grad).
+   - Physisch getrennte 1024-Bit-Wurzeln für Verschlüsselung vs. Carter-Wegman-Polynom-MAC über Lucas’ Mersenne-Primzahl $2^{127} - 1$, verifiziert in konstanter Zeit via `subtle::ConstantTimeEq`.
+4. **Memory-Hygiene & 100 % Panic-Freiheit:**
+   - `#![forbid(unsafe_code)]`, `ZeroizeOnDrop` auf allen Schlüssel- und Arena-Strukturen, **null** `.unwrap()`/`.expect()` im Produktionscode und 10.000-Iterationen-Mutations-/Overflow-Fuzzing in `cargo test`.
 
 ---
 
-## Benutzung
+## 🧪 Tests & Fuzzing
 
 ```bash
-cargo build --release
-
-# 1) Schlüsselpaar + strenger Shannon-V-KAGE-Hyperschlüssel (z. B. 16 KiB Pad)
-hdx keygen -o alice
-hdx vkage-keygen -o shared.vkage --pad-bytes 16384 --strict-shannon
-
-# 2) Mehrere Nachrichten nacheinander verschlüsseln (Pad-Offset rückt automatisch vor!)
-hdx encrypt -t alice.pub --vkage shared.vkage -i msg1.txt -o msg1.hdx
-hdx encrypt -t alice.pub --vkage shared.vkage -i msg2.txt -o msg2.hdx
-hdx fingerprint shared.vkage
-
-# 3) Entschlüsseln mit Replay-Schutz
-hdx decrypt -k alice.sec --vkage shared.vkage --replay-log rx.log -i msg1.hdx -o out1.txt
-hdx decrypt -k alice.sec --vkage shared.vkage --replay-log rx.log -i msg2.hdx -o out2.txt
-
-# 4) Reine V-KAGE-Verschlüsselung mit sofortigem Pad-Burning (Forward Secrecy für Sender)
-cp shared.vkage sender.vkage
-hdx vkage-encrypt -k sender.vkage --burn-used-pad -i geheim.txt -o geheim.vk
-hdx vkage-decrypt -k shared.vkage -i geheim.vk -o offen.txt
+cargo test --release
+cargo fuzz run fuzz_vkage_and_hdx   # optional via cargo-fuzz
 ```
 
-Fuzzing:
+## ⚠️ Kryptographische Einordnung
 
-```bash
-cargo test --release          # inkl. 10.000-Iterationen-Mutations- & Overflow-Fuzzer
-cargo fuzz run fuzz_vkage_and_hdx   # kontinuierliches Coverage-Guided Fuzzing (optional, cargo-fuzz)
-```
+- Kein reines Public-Key-Verfahren ohne vorab geteilte Entropie kann `P = NP` überleben, da die Relation `Public Key → Secret Key` selbst in `NP` liegt. Der äußere `P = NP`-Modus nutzt daher bewusst einen **nicht-öffentlichen `.vkage`-Hyperschlüssel**.
+- Bedingungslose `P = NP`-Immunität ($I(M; C) = 0$) gilt für alle Nachrichten innerhalb des frischen, unverbrauchten Pad-Vorrats (`--strict-shannon`). Darüber hinaus wirken die heuristischen Barrieren (Unizitätsdistanz, 64-KiB-Arena, 4-Streifen-AONT, 4D-Tesserakt) sowie in der Hybrid-Kaskade zusätzlich `ML-KEM-768 + X25519 + XChaCha20-Poly1305`.
+
+## 📄 Lizenz
+
+Dual-lizenziert unter [MIT](LICENSE-MIT) oder [Apache-2.0](LICENSE-APACHE).

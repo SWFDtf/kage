@@ -14,9 +14,48 @@ use hyperdim_crypt::{
 };
 use zeroize::Zeroizing;
 
-/// HDX + V-KAGE v2 – mehrdimensionale, quantenresistente & seitenkanalgehärtete Verschlüsselung
+const LONG_ABOUT: &str = "\
+KAGE – Mehrdimensionale, quantenresistente & seitenkanalgehärtete Verschlüsselung.
+
+Kombiniert drei unabhängige kryptographische Dimensionen:
+  1. V-KAGE v2 (innen)  : Eigener 1024-Bit-4D-Tesserakt + Constant-Time-64-KiB-Arena
+                          + 4-Streifen-All-Or-Nothing-Kopplung + M127²-Carter-Wegman-MAC
+  2. Hybrid-KEM + AEAD  : ML-KEM-768 (FIPS 203, 768D-Gitter) + X25519 + XChaCha20-Poly1305
+  3. V-KAGE v2 (außen)  : Optionaler nicht-öffentlicher .vkage-Hyperschlüssel mit
+                          flaschenhalsfreiem One-Time-Pad-Cursor (I(M;C) = 0 gegen P=NP)";
+
+const AFTER_HELP: &str = "\
+BEISPIELE (SCHNELLSTART):
+  1) Hybrides Schlüsselpaar + P=NP-gehärteten V-KAGE-Hyperschlüssel erzeugen:
+     kage keygen -o alice
+     kage vkage-keygen -o shield.vkage --for-file geheim.pdf --strict-shannon
+
+  2) Volle 3-Dimensionen-Verschlüsselung (V-KAGE außen + Hybrid-PQ + V-KAGE innen):
+     kage encrypt -t alice.pub --vkage shield.vkage -i geheim.pdf -o geheim.kage
+     kage decrypt -k alice.sec --vkage shield.vkage -i geheim.kage -o offen.pdf
+
+  3) Reine Public-Key-Verschlüsselung (ML-KEM-768 + X25519 + XChaCha20 + inneres V-KAGE):
+     kage encrypt -t alice.pub -i nachricht.txt -o nachricht.kage
+     kage decrypt -k alice.sec -i nachricht.kage -o nachricht_offen.txt
+
+  4) Reine V-KAGE-Verschlüsselung (ohne Public Key, mit Forward-Secrecy-Pad-Burning):
+     kage vkage-encrypt -k sender.vkage --burn-used-pad -i geheim.txt -o geheim.vk
+     kage vkage-decrypt -k empfaenger.vkage --replay-log rx.log -i geheim.vk -o offen.txt
+
+  5) Fingerabdruck oder verbleibendes Shannon-Pad prüfen:
+     kage fingerprint alice.pub
+     kage fingerprint shield.vkage";
+
+/// KAGE – Mehrdimensionale, quantenresistente Verschlüsselung (ML-KEM-768 + X25519 + V-KAGE v2)
 #[derive(Parser)]
-#[command(name = "hdx", version)]
+#[command(
+    name = "kage",
+    version,
+    about = "KAGE – Mehrdimensionale, quantenresistente Verschlüsselung mit V-KAGE-v2-Hyperdimension",
+    long_about = LONG_ABOUT,
+    after_help = AFTER_HELP,
+    propagate_version = true
+)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -24,92 +63,105 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Neues hybrides Schlüsselpaar erzeugen (<name>.pub, <name>.sec und optional <name>.vkage)
+    /// Hybrides Post-Quanten-Schlüsselpaar erzeugen (<name>.pub, <name>.sec und optional <name>.vkage)
     Keygen {
-        #[arg(short, long, default_value = "hdx")]
+        /// Basisname der zu erzeugenden Schlüsseldateien (z. B. 'alice' -> alice.pub, alice.sec)
+        #[arg(short, long, default_value = "kage", value_name = "BASISNAME")]
         out: PathBuf,
-        /// Erzeugt zusätzlich einen privaten .vkage-Hyperschlüssel für die äußere P=NP-Dimension
+        /// Erzeugt zusätzlich sofort einen privaten .vkage-Hyperschlüssel (4096 B Pad)
         #[arg(long)]
         with_vkage: bool,
     },
     /// Zustandsbehafteten, nicht-öffentlichen V-KAGE-v2-Hyperschlüssel (.vkage) erzeugen
     VkageKeygen {
-        /// Ausgabedatei für den V-KAGE-Hyperschlüssel (Rechte 0600)
-        #[arg(short, long, default_value = "hdx.vkage")]
+        /// Ausgabepfad für die .vkage-Schlüsseldatei (wird mit Dateirechten 0600 angelegt)
+        #[arg(short, long, default_value = "shield.vkage", value_name = "DATEI")]
         out: PathBuf,
         /// Direkte flaschenhalsfreie Pad-Kapazität in Bytes (Standard: 4096 = 32.768 Bit)
-        #[arg(short, long, default_value_t = vkage::DEFAULT_PAD_BYTES)]
+        #[arg(short, long, default_value_t = vkage::DEFAULT_PAD_BYTES, value_name = "BYTES")]
         pad_bytes: usize,
-        /// Passt die Pad-Größe automatisch an eine Zieldatei an (für 100% Shannon I(M;C)=0)
-        #[arg(long)]
+        /// Berechnet die Pad-Größe automatisch passend für eine Zieldatei (100 % Shannon I(M;C)=0)
+        #[arg(long, value_name = "ZIELDATEI")]
         for_file: Option<PathBuf>,
-        /// Verbietet Verschlüsselung, sobald das frische One-Time-Pad erschöpft ist
+        /// Verbietet Verschlüsselung, sobald das unverbrauchte One-Time-Pad erschöpft ist
         #[arg(long)]
         strict_shannon: bool,
-        /// Nullt verbrauchte Pad-Bytes sofort beim Verschlüsseln (Forward Secrecy für Sender-Kopie!)
+        /// Nullt verbrauchte Pad-Bytes automatisch nach jeder Verschlüsselung (Forward Secrecy)
         #[arg(long)]
         burn_on_encrypt: bool,
     },
-    /// Datei für einen Public Key verschlüsseln (optional mit zustandsbehaftetem V-KAGE-Schutzschild obendrauf)
+    /// Datei für einen Public Key verschlüsseln (optional mit äußerem V-KAGE-Schutzschild obendrauf)
     Encrypt {
-        /// Public Key des Empfängers (.pub)
-        #[arg(short, long)]
+        /// Öffentlicher Schlüssel des Empfängers (.pub)
+        #[arg(short, long, value_name = "PUBKEY")]
         to: PathBuf,
-        /// Optionaler privater V-KAGE-Hyperschlüssel (.vkage) – Offset wird automatisch fortgeschrieben!
-        #[arg(long)]
+        /// Optionaler privater V-KAGE-Hyperschlüssel (.vkage) als äußerste P=NP-Dimension
+        #[arg(long, value_name = "VKAGE_KEY")]
         vkage: Option<PathBuf>,
-        /// Nullt das verbrauchte Pad-Slice nach dieser Verschlüsselung physisch in der .vkage-Datei
+        /// Nullt das verbrauchte Pad-Intervall nach dem Verschlüsseln physisch in der .vkage-Datei
         #[arg(long)]
         burn_used_pad: bool,
-        #[arg(short, long)]
+        /// Zu verschlüsselnde Eingabedatei
+        #[arg(short, long, value_name = "EINGABE")]
         input: PathBuf,
-        #[arg(short, long)]
+        /// Pfad für die verschlüsselte Ausgabedatei
+        #[arg(short, long, value_name = "AUSGABE")]
         output: PathBuf,
     },
     /// Datei mit eigenem Secret Key (und optional äußerem V-KAGE-Hyperschlüssel) entschlüsseln
     Decrypt {
-        /// Eigener Secret Key (.sec)
-        #[arg(short, long)]
+        /// Geheimer Schlüssel des Empfängers (.sec)
+        #[arg(short, long, value_name = "SECKEY")]
         key: PathBuf,
         /// Optionaler äußerer V-KAGE-Hyperschlüssel (.vkage)
-        #[arg(long)]
+        #[arg(long, value_name = "VKAGE_KEY")]
         vkage: Option<PathBuf>,
-        /// Optionale Replay-Log-Datei, um doppelte (Generation, Pad-Offset)-Pakete dauerhaft abzulehnen
-        #[arg(long)]
+        /// Optionale Replay-Log-Datei, um wiedereingespielte Pakete dauerhaft abzulehnen
+        #[arg(long, value_name = "LOGDATEI")]
         replay_log: Option<PathBuf>,
-        #[arg(short, long)]
+        /// Verschlüsselte Eingabedatei
+        #[arg(short, long, value_name = "EINGABE")]
         input: PathBuf,
-        #[arg(short, long)]
+        /// Zielpfad für die entschlüsselte Ausgabedatei
+        #[arg(short, long, value_name = "AUSGABE")]
         output: PathBuf,
     },
-    /// Datei ausschließlich mit der eigenständigen V-KAGE-v2-Engine verschlüsseln (mit Offset-Fortschreibung)
+    /// Datei ausschließlich mit der eigenständigen V-KAGE-v2-Engine verschlüsseln (ohne Public Key)
     VkageEncrypt {
-        /// Privater V-KAGE-Hyperschlüssel (.vkage)
-        #[arg(short, long)]
+        /// Privater V-KAGE-Hyperschlüssel (.vkage) – Pad-Cursor rückt automatisch vor
+        #[arg(short, long, value_name = "VKAGE_KEY")]
         key: PathBuf,
-        /// Nullt das verbrauchte Pad-Slice nach dieser Verschlüsselung physisch in der .vkage-Datei
+        /// Nullt das verbrauchte Pad-Intervall sofort physisch in der .vkage-Datei
         #[arg(long)]
         burn_used_pad: bool,
-        #[arg(short, long)]
+        /// Zu verschlüsselnde Eingabedatei
+        #[arg(short, long, value_name = "EINGABE")]
         input: PathBuf,
-        #[arg(short, long)]
+        /// Pfad für die verschlüsselte Ausgabedatei
+        #[arg(short, long, value_name = "AUSGABE")]
         output: PathBuf,
     },
-    /// Reine V-KAGE-Datei entschlüsseln
+    /// Reine V-KAGE-v2-Datei entschlüsseln
     VkageDecrypt {
         /// Privater V-KAGE-Hyperschlüssel (.vkage)
-        #[arg(short, long)]
+        #[arg(short, long, value_name = "VKAGE_KEY")]
         key: PathBuf,
         /// Optionale Replay-Log-Datei gegen Paket-Wiedereinspielung
-        #[arg(long)]
+        #[arg(long, value_name = "LOGDATEI")]
         replay_log: Option<PathBuf>,
-        #[arg(short, long)]
+        /// Verschlüsselte V-KAGE-Datei
+        #[arg(short, long, value_name = "EINGABE")]
         input: PathBuf,
-        #[arg(short, long)]
+        /// Zielpfad für die entschlüsselte Ausgabedatei
+        #[arg(short, long, value_name = "AUSGABE")]
         output: PathBuf,
     },
-    /// Fingerabdruck eines Public Keys oder detaillierten Zustand eines .vkage-Schlüssels anzeigen
-    Fingerprint { key: PathBuf },
+    /// Fingerabdruck eines Public Keys (.pub) oder Status eines .vkage-Hyperschlüssels anzeigen
+    Fingerprint {
+        /// Pfad zu einer .pub- oder .vkage-Datei
+        #[arg(value_name = "SCHLÜSSELDATEI")]
+        key: PathBuf,
+    },
 }
 
 fn write_secret_new(path: &Path, data: &[u8]) -> std::io::Result<()> {
@@ -123,8 +175,6 @@ fn write_secret_new(path: &Path, data: &[u8]) -> std::io::Result<()> {
     opts.open(path)?.write_all(data)
 }
 
-/// Atomare Aktualisierung einer bestehenden `.vkage`-Schlüsseldatei (Temp-Datei + Rename mit 0600),
-/// damit `pad_cursor`, `generation` und `burned_up_to` niemals halbgeschrieben zurückbleiben.
 fn write_secret_atomic_update(path: &Path, data: &[u8]) -> std::io::Result<()> {
     let mut tmp = path.as_os_str().to_os_string();
     tmp.push(".tmp");
@@ -215,7 +265,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             fs::write(&pub_path, sk.public().to_bytes())?;
             println!("🔐 Hybrides Schlüsselpaar erzeugt");
             println!("   Public : {}", pub_path.display());
-            println!("   Secret : {} (Rechte 0600)", sec_path.display());
+            println!("   Secret : {}", sec_path.display());
             println!("   Fingerprint: {}", sk.public().fingerprint());
 
             if with_vkage {
@@ -247,7 +297,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             vk.set_strict_shannon(strict_shannon);
             vk.set_burn_on_encrypt(burn_on_encrypt);
             write_secret_new(&out, &vk.to_bytes())?;
-            println!("🌌 V-KAGE-v2-Hyperschlüssel erzeugt (Rechte 0600, mit 128-Bit-Selbstprüfsumme)");
+            println!("🌌 V-KAGE-v2-Hyperschlüssel erzeugt (mit 128-Bit-Selbstprüfsumme)");
             println!("   Datei         : {}", out.display());
             println!("   Key-ID        : {}", vk.key_id());
             println!(
@@ -282,7 +332,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 write_secret_atomic_update(&vkp, &vk.to_bytes())?;
                 fs::write(&output, ct)?;
                 println!(
-                    "✅ 3-Dimensionen-Verschlüsselung (V-KAGE v2 außen + HDX + V-KAGE v2 innen) für {} + {} → {}",
+                    "✅ 3-Dimensionen-Verschlüsselung (V-KAGE v2 außen + Hybrid-PQ + V-KAGE v2 innen) für {} + {} → {}",
                     pk.fingerprint(),
                     vk.key_id(),
                     output.display()
@@ -292,7 +342,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let ct = encrypt(&pk, &pt)?;
                 fs::write(&output, ct)?;
                 println!(
-                    "✅ Kaskaden-Verschlüsselung (HDX + innere V-KAGE-v2-Dimension) für {} → {}",
+                    "✅ Kaskaden-Verschlüsselung (Hybrid-PQ + innere V-KAGE-v2-Dimension) für {} → {}",
                     pk.fingerprint(),
                     output.display()
                 );
@@ -385,7 +435,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 );
             } else {
                 return Err(
-                    "weder ein gültiger HDX-Public-Key noch ein unbeschädigter V-KAGE-Hyperschlüssel"
+                    "weder ein gültiger Public-Key (.pub) noch ein unbeschädigter V-KAGE-Hyperschlüssel (.vkage)"
                         .into(),
                 );
             }
