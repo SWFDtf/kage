@@ -101,7 +101,6 @@ kage fingerprint shield.vkage
 
 ```bash
 cargo test --release
-cargo fuzz run fuzz_vkage_and_hdx   # optional via cargo-fuzz
 ```
 
 ## ⚠️ Kryptographische Einordnung
