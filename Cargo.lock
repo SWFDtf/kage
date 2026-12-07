@@ -277,7 +277,7 @@ dependencies = [
 
 [[package]]
 name = "hyperdim-crypt"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chacha20poly1305",
  "clap",
@@ -285,6 +285,7 @@ dependencies = [
  "ml-kem",
  "rand",
  "sha2",
+ "subtle",
  "thiserror",
  "x25519-dalek",
  "zeroize",

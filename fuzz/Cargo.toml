@@ -1,0 +1,23 @@
+[package]
+name = "hyperdim-crypt-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.hyperdim-crypt]
+path = ".."
+
+[[bin]]
+name = "fuzz_vkage_and_hdx"
+path = "fuzz_targets/fuzz_vkage_and_hdx.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]

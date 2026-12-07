@@ -1,37 +1,10 @@
-//! # hyperdim-crypt (HDX + V-KAGE)
+//! # hyperdim-crypt (HDX + V-KAGE v2)
 //!
 //! Mehrdimensionale, hybride, quantenresistente Verschlüsselung mit der
-//! komplett eigenständig entwickelten Zusatzdimension **V-KAGE**
+//! seitenkanal- und zustandsgehärteten Zusatzdimension **V-KAGE v2**
 //! (*Verschränkte Kaskadierte All-or-Nothing Gitter-Entropie*).
-//!
-//! ## Die Schichten (Zwiebel-/Kaskaden-Prinzip)
-//!
-//! ```text
-//!  ┌─────────────────────────────────────────────────────────────────────────┐
-//!  │ Dimension 3 (optional obendrauf, nicht-öffentlich, P=NP-Schutzschild):  │
-//!  │   V-KAGE Sovereign Outer Layer (.vkage Hyper-Key ohne Hash-Flaschenhals)│
-//!  │  ┌───────────────────────────────────────────────────────────────────┐  │
-//!  │  │ Dimension 2 (Standard-Hybrid, Post-Quanten + Klassisch):          │  │
-//!  │  │   ML-KEM-768 (768D-Gitter) + X25519 → XChaCha20-Poly1305 (AEAD)   │  │
-//!  │  │  ┌─────────────────────────────────────────────────────────────┐  │  │
-//!  │  │  │ Dimension 1 (Immer aktiv, unabhängiger KEM-Subkey):         │  │  │
-//!  │  │  │   V-KAGE Inner Engine (4D-Tesserakt + 64-KiB-Arena + AONT)  │  │  │
-//!  │  │  └─────────────────────────────────────────────────────────────┘  │  │
-//!  │  └───────────────────────────────────────────────────────────────────┘  │
-//!  └─────────────────────────────────────────────────────────────────────────┘
-//! ```
-//!
-//! - **Ohne separaten `.vkage`-Schlüssel** (`encrypt` / `decrypt`) durchläuft jede
-//!   Nachricht automatisch sowohl die eigene **V-KAGE-Engine** als auch
-//!   `XChaCha20-Poly1305`, gespeist aus zwei kryptographisch getrennten
-//!   HKDF-SHA512-Domänen über `ML-KEM-768 + X25519`.
-//! - **Mit privatem `.vkage`-Hyperschlüssel obendrauf** (`encrypt_with_vkage` /
-//!   `decrypt_with_vkage`) wird das komplette HDX-Paket zusätzlich in eine äußere,
-//!   nicht-öffentliche **V-KAGE-Dimension** gehüllt. Weil für `.vkage` kein Public
-//!   Key existiert und die Pad-Entropie flaschenhalsfrei einfließt, bleibt diese
-//!   Schicht bei ausreichender Pad-Größe selbst unter `P = NP` informationstheoretisch
-//!   unbrechbar (`I(M; C) = 0`) – und darüber hinaus durch 64-KiB-RAM-Schaltkreisfaltung,
-//!   All-Or-Nothing-Kopplung und hohe Unizitätsdistanz gehärtet.
+
+#![forbid(unsafe_code)]
 
 pub mod vkage;
 
@@ -46,10 +19,13 @@ use ml_kem::{
 };
 use rand::{rngs::OsRng, RngCore};
 use sha2::{Digest, Sha256, Sha512};
+use subtle::ConstantTimeEq;
 use x25519_dalek::{EphemeralSecret, PublicKey as XPublic, StaticSecret};
 use zeroize::Zeroizing;
 
-pub use vkage::{PnpRegime, VkageError, VkageKey};
+pub use vkage::{
+    PacketHeader, PnpRegime, ReplayTracker, VkageError, VkageKey,
+};
 
 type KemEk = <MlKem768 as KemCore>::EncapsulationKey;
 type KemDk = <MlKem768 as KemCore>::DecapsulationKey;
@@ -72,7 +48,8 @@ const KDF_INFO_V1: &[u8] = b"hyperdim-crypt/v1/xchacha20poly1305-key";
 
 const KDF_SALT_V2: &[u8] = b"hyperdim-crypt/v2/hybrid-kem+vkage/ml-kem-768+x25519";
 const KDF_INFO_AEAD_V2: &[u8] = b"hyperdim-crypt/v2/xchacha20poly1305-outer-key";
-const KDF_INFO_VKAGE_V2: &[u8] = b"hyperdim-crypt/v2/vkage-inner-hyperkey-2048";
+const KDF_INFO_VKAGE_ENC_V2: &[u8] = b"hyperdim-crypt/v2/vkage-inner-enc-root-1024";
+const KDF_INFO_VKAGE_MAC_V2: &[u8] = b"hyperdim-crypt/v2/vkage-inner-mac-root-1024";
 
 pub const PUBLIC_KEY_LEN: usize = MAGIC_LEN + X25519_LEN + MLKEM_EK_LEN;
 pub const SECRET_KEY_LEN: usize = MAGIC_LEN + X25519_LEN + MLKEM_DK_LEN + PUBLIC_KEY_LEN;
@@ -99,6 +76,7 @@ pub struct PublicKey {
 }
 
 /// Geheimer Schlüssel (enthält zusätzlich den zugehörigen öffentlichen Schlüssel).
+/// `StaticSecret` implementiert bereits `ZeroizeOnDrop`.
 pub struct SecretKey {
     x: StaticSecret,
     kem: KemDk,
@@ -115,12 +93,19 @@ impl PublicKey {
     }
 
     pub fn from_bytes(b: &[u8]) -> Result<Self, Error> {
-        if b.len() != PUBLIC_KEY_LEN || &b[..MAGIC_LEN] != PUB_MAGIC {
+        if b.len() != PUBLIC_KEY_LEN || b.get(..MAGIC_LEN) != Some(PUB_MAGIC) {
             return Err(Error::Format("kein HDX-Public-Key"));
         }
+        let x_slice = b
+            .get(MAGIC_LEN..MAGIC_LEN + X25519_LEN)
+            .ok_or(Error::Format("X25519-Schlüssellänge"))?;
+        let kem_slice = b
+            .get(MAGIC_LEN + X25519_LEN..)
+            .ok_or(Error::Format("ML-KEM-Schlüssellänge"))?;
+
         let mut x = [0u8; X25519_LEN];
-        x.copy_from_slice(&b[MAGIC_LEN..MAGIC_LEN + X25519_LEN]);
-        let enc = Encoded::<KemEk>::try_from(&b[MAGIC_LEN + X25519_LEN..])
+        x.copy_from_slice(x_slice);
+        let enc = Encoded::<KemEk>::try_from(kem_slice)
             .map_err(|_| Error::Format("ML-KEM-Schlüssellänge"))?;
         Ok(Self {
             x: XPublic::from(x),
@@ -170,19 +155,32 @@ impl SecretKey {
     }
 
     pub fn from_bytes(b: &[u8]) -> Result<Self, Error> {
-        if b.len() != SECRET_KEY_LEN || &b[..MAGIC_LEN] != SEC_MAGIC {
+        if b.len() != SECRET_KEY_LEN || b.get(..MAGIC_LEN) != Some(SEC_MAGIC) {
             return Err(Error::Format("kein HDX-Secret-Key"));
         }
         let mut p = MAGIC_LEN;
+        let x_slice = b
+            .get(p..p + X25519_LEN)
+            .ok_or(Error::Format("X25519-Secret-Länge"))?;
         let mut xb = Zeroizing::new([0u8; X25519_LEN]);
-        xb.copy_from_slice(&b[p..p + X25519_LEN]);
+        xb.copy_from_slice(x_slice);
         p += X25519_LEN;
-        let enc = Encoded::<KemDk>::try_from(&b[p..p + MLKEM_DK_LEN])
+
+        let kem_slice = b
+            .get(p..p + MLKEM_DK_LEN)
+            .ok_or(Error::Format("ML-KEM-Secret-Länge"))?;
+        let enc = Encoded::<KemDk>::try_from(kem_slice)
             .map_err(|_| Error::Format("ML-KEM-Schlüssellänge"))?;
         p += MLKEM_DK_LEN;
-        let public = PublicKey::from_bytes(&b[p..])?;
+
+        let pub_slice = b.get(p..).ok_or(Error::Format("Public-Key-Anhang fehlt"))?;
+        let public = PublicKey::from_bytes(pub_slice)?;
         let x = StaticSecret::from(*xb);
-        if XPublic::from(&x).as_bytes() != public.x.as_bytes() {
+
+        // Constant-Time-Konsistenzprüfung zwischen abgeleitetem und gespeichertem X25519-Public-Key
+        let derived_pub = XPublic::from(&x);
+        let matches: bool = derived_pub.as_bytes().ct_eq(public.x.as_bytes()).into();
+        if !matches {
             return Err(Error::Format("Public Key passt nicht zum Secret Key"));
         }
         Ok(Self {
@@ -204,7 +202,7 @@ fn derive_v1_key(
     eph_pk: &[u8],
     kem_ct: &[u8],
     recipient_pk: &[u8],
-) -> Zeroizing<[u8; 32]> {
+) -> Result<Zeroizing<[u8; 32]>, Error> {
     let mut ikm = Zeroizing::new(Vec::with_capacity(ss_kem.len() + ss_x.len()));
     ikm.extend_from_slice(ss_kem);
     ikm.extend_from_slice(ss_x);
@@ -218,21 +216,21 @@ fn derive_v1_key(
     info.extend_from_slice(recipient_pk);
 
     let mut okm = Zeroizing::new([0u8; 32]);
-    hk.expand(&info, okm.as_mut())
-        .expect("32 Byte sind eine gültige HKDF-Länge");
-    okm
+    hk.expand(&info, okm.as_mut()).map_err(|_| Error::Internal)?;
+    Ok(okm)
 }
 
-/// Leitet zwei strikt domänengetrennte Schlüssel aus `ML-KEM-768 ‖ X25519` ab:
-/// 1. 256-Bit-Schlüssel für `XChaCha20-Poly1305`
-/// 2. 2048-Bit-Schlüsselmaterial für die innere `V-KAGE`-Dimension
+/// Leitet drei strikt unabhängige HKDF-SHA512-Domänen aus `ML-KEM-768 ‖ X25519` ab:
+/// 1. `aead_key` (256 Bit) für `XChaCha20-Poly1305`
+/// 2. `vkage_enc_root` (1024 Bit) ausschließlich für V-KAGE-Verschlüsselung
+/// 3. `vkage_mac_root` (1024 Bit) ausschließlich für V-KAGE-Carter-Wegman/Sponge-MAC
 fn derive_v2_cascade_keys(
     ss_kem: &[u8],
     ss_x: &[u8],
     eph_pk: &[u8],
     kem_ct: &[u8],
     recipient_pk: &[u8],
-) -> CascadeKeys {
+) -> Result<CascadeKeys, Error> {
     let mut ikm = Zeroizing::new(Vec::with_capacity(ss_kem.len() + ss_x.len()));
     ikm.extend_from_slice(ss_kem);
     ikm.extend_from_slice(ss_x);
@@ -240,49 +238,53 @@ fn derive_v2_cascade_keys(
 
     let transcript_len = eph_pk.len() + kem_ct.len() + recipient_pk.len();
 
-    let mut info_aead = Vec::with_capacity(KDF_INFO_AEAD_V2.len() + transcript_len);
-    info_aead.extend_from_slice(KDF_INFO_AEAD_V2);
-    info_aead.extend_from_slice(eph_pk);
-    info_aead.extend_from_slice(kem_ct);
-    info_aead.extend_from_slice(recipient_pk);
+    let expand_with_label = |label: &[u8], out: &mut [u8]| -> Result<(), Error> {
+        let mut info = Vec::with_capacity(label.len() + transcript_len);
+        info.extend_from_slice(label);
+        info.extend_from_slice(eph_pk);
+        info.extend_from_slice(kem_ct);
+        info.extend_from_slice(recipient_pk);
+        hk.expand(&info, out).map_err(|_| Error::Internal)
+    };
 
     let mut aead_key = Zeroizing::new([0u8; 32]);
-    hk.expand(&info_aead, aead_key.as_mut())
-        .expect("32 Byte gültige HKDF-Länge");
+    expand_with_label(KDF_INFO_AEAD_V2, aead_key.as_mut())?;
 
-    let mut info_vk = Vec::with_capacity(KDF_INFO_VKAGE_V2.len() + transcript_len);
-    info_vk.extend_from_slice(KDF_INFO_VKAGE_V2);
-    info_vk.extend_from_slice(eph_pk);
-    info_vk.extend_from_slice(kem_ct);
-    info_vk.extend_from_slice(recipient_pk);
+    let mut vk_raw = Zeroizing::new([0u8; vkage::CORE_KEY_LEN]);
+    expand_with_label(KDF_INFO_VKAGE_ENC_V2, &mut vk_raw[0..128])?;
+    expand_with_label(KDF_INFO_VKAGE_MAC_V2, &mut vk_raw[128..256])?;
 
-    let mut vk_raw = Zeroizing::new([0u8; vkage::MIN_KEY_ENTROPY]);
-    hk.expand(&info_vk, vk_raw.as_mut())
-        .expect("256 Byte gültige HKDF-SHA512-Länge");
-    let vkage_key = VkageKey::from_raw_entropy(&vk_raw[..]).expect("256 Byte sind gültig");
+    let vkage_key = VkageKey::from_raw_entropy(&vk_raw[..])?;
 
-    CascadeKeys {
+    Ok(CascadeKeys {
         aead_key,
         vkage_key,
-    }
+    })
 }
 
-/// Berechnet die empfohlene `.vkage`-Pad-Größe in Bytes, damit ein komplettes
-/// gestapeltes `V-KAGE(HDX(V-KAGE(plaintext)))`-Paket für eine Datei der Größe
-/// `plaintext_len` vollständig im informationstheoretischen `I(M; C) = 0`-Regime liegt.
+/// Berechnet die benötigte `.vkage`-Pad-Größe in Bytes (inklusive 32-Byte-One-Time-Tag-Maske),
+/// damit ein komplettes gestapeltes `V-KAGE(HDX(V-KAGE(plaintext)))`-Paket für eine Datei der
+/// Größe `plaintext_len` zu 100 % im informationstheoretischen `I(M; C) = 0`-Regime liegt.
 pub fn vkage_pad_needed_for_hdx(plaintext_len: usize) -> usize {
-    let inner_vk_max =
-        8 + vkage::VKAGE_NONCE_LEN + VkageKey::pad_needed_for_len(plaintext_len) + vkage::VKAGE_TAG_LEN;
+    // Innere V-KAGE-Ausgabe: 72 Header + max_inner_body + 32 Tag
+    // Beachte: pad_needed_for_len(n) = 32 (Tag-Pad) + max_body(n) => max_body(n) = pad_needed - 32
+    let inner_body_max = VkageKey::pad_needed_for_len(plaintext_len).saturating_sub(vkage::VKAGE_TAG_LEN);
+    let inner_vk_max = vkage::PACKET_HEADER_LEN + inner_body_max + vkage::VKAGE_TAG_LEN;
     let hdx_max = OVERHEAD + inner_vk_max;
     VkageKey::pad_needed_for_len(hdx_max)
 }
 
-/// Verschlüsselt `plaintext` für `recipient` über die 3-stufige Kaskade:
-/// `XChaCha20-Poly1305( V-KAGE( plaintext ) )`, geschlüsselt via `ML-KEM-768 + X25519`.
+/// Maximale Größe des inneren `HDX_v2`-Pakets vor der äußeren V-KAGE-Hülle.
+pub fn max_inner_hdx_len(plaintext_len: usize) -> usize {
+    let inner_body_max = VkageKey::pad_needed_for_len(plaintext_len).saturating_sub(vkage::VKAGE_TAG_LEN);
+    OVERHEAD + vkage::PACKET_HEADER_LEN + inner_body_max + vkage::VKAGE_TAG_LEN
+}
+
+/// Verschlüsselt `plaintext` für `recipient` über die Kaskade:
+/// `XChaCha20-Poly1305( V-KAGE_v2( plaintext ) )`, geschlüsselt via `ML-KEM-768 + X25519`.
 pub fn encrypt(recipient: &PublicKey, plaintext: &[u8]) -> Result<Vec<u8>, Error> {
     let mut rng = OsRng;
 
-    // 1. Klassischer Teil: ephemeres X25519
     let eph = EphemeralSecret::random_from_rng(&mut rng);
     let eph_pk = XPublic::from(&eph);
     let ss_x = eph.diffie_hellman(&recipient.x);
@@ -290,7 +292,6 @@ pub fn encrypt(recipient: &PublicKey, plaintext: &[u8]) -> Result<Vec<u8>, Error
         return Err(Error::Format("schwacher X25519-Schlüssel des Empfängers"));
     }
 
-    // 2. Post-Quanten-Teil: ML-KEM-768 (768-dimensionales Modul-Gitter)
     let (ct, ss_kem) = recipient
         .kem
         .encapsulate(&mut rng)
@@ -303,12 +304,10 @@ pub fn encrypt(recipient: &PublicKey, plaintext: &[u8]) -> Result<Vec<u8>, Error
         eph_pk.as_bytes(),
         ct.as_slice(),
         &rpk,
-    );
+    )?;
 
-    // 3. Innere eigene Dimension: V-KAGE (AONT + Chaffing + 64-KiB-Arena + 4D-Tesserakt + M127²-MAC)
-    let vk_inner = Zeroizing::new(vkage::encrypt(&keys.vkage_key, plaintext));
+    let vk_inner = Zeroizing::new(vkage::encrypt(&keys.vkage_key, plaintext)?);
 
-    // 4. Äußere Standard-AEAD-Schicht: XChaCha20-Poly1305 mit vollständigem Header als AAD
     let mut nonce = [0u8; NONCE_LEN];
     rng.fill_bytes(&mut nonce);
 
@@ -332,39 +331,58 @@ pub fn encrypt(recipient: &PublicKey, plaintext: &[u8]) -> Result<Vec<u8>, Error
     Ok(out)
 }
 
-/// Verschlüsselt `plaintext` für `recipient` UND legt zusätzlich eine souveräne,
-/// nicht-öffentliche **V-KAGE-Dimension obendrauf** (`V-KAGE_outer( HDX_v2( plaintext ) )`).
-///
-/// Selbst falls `P = NP` den Public Key (`X25519 + ML-KEM-768`) bricht, schützt
-/// der nicht-öffentliche [`VkageKey`] das gesamte Paket weiter.
+/// Zustandsbehaftete 3-Dimensionen-Verschlüsselung (`V-KAGE_outer` + `HDX` + `V-KAGE_inner`):
+/// Schreibt `pad_cursor` und `generation` im übergebenen [`VkageKey`] automatisch fort,
+/// um Two-Time-Pad-Wiederverwendung auszuschließen.
+pub fn encrypt_with_vkage_stateful(
+    recipient: &PublicKey,
+    vk_outer: &mut VkageKey,
+    plaintext: &[u8],
+) -> Result<Vec<u8>, Error> {
+    let hdx_packet = Zeroizing::new(encrypt(recipient, plaintext)?);
+    Ok(vkage::encrypt_stateful(vk_outer, &hdx_packet)?)
+}
+
+/// Zustandslose Variante von [`encrypt_with_vkage_stateful`] für einmalig im Speicher erzeugte Schlüssel.
 pub fn encrypt_with_vkage(
     recipient: &PublicKey,
     vk_outer: &VkageKey,
     plaintext: &[u8],
 ) -> Result<Vec<u8>, Error> {
     let hdx_packet = Zeroizing::new(encrypt(recipient, plaintext)?);
-    Ok(vkage::encrypt(vk_outer, &hdx_packet))
+    Ok(vkage::encrypt(vk_outer, &hdx_packet)?)
 }
 
-/// Entschlüsselt eine mit [`encrypt`] erzeugte Nachricht (unterstützt `HDXMSG02` sowie `HDXMSG01`).
+/// Entschlüsselt eine mit [`encrypt`] erzeugte Nachricht.
 pub fn decrypt(sk: &SecretKey, data: &[u8]) -> Result<Zeroizing<Vec<u8>>, Error> {
     if data.len() < OVERHEAD {
         return Err(Error::Format("keine HDX-Nachricht"));
     }
-    let is_v2 = &data[..MAGIC_LEN] == MSG_MAGIC_V2;
-    let is_v1 = &data[..MAGIC_LEN] == MSG_MAGIC_V1;
+    let magic = data.get(..MAGIC_LEN).ok_or(Error::Format("Header zu kurz"))?;
+    let is_v2 = magic == MSG_MAGIC_V2;
+    let is_v1 = magic == MSG_MAGIC_V1;
     if !is_v2 && !is_v1 {
-        return Err(Error::Format("keine HDX-Nachricht (evtl. äußerer --vkage-Schlüssel nötig?)"));
+        return Err(Error::Format(
+            "keine HDX-Nachricht (evtl. äußerer --vkage-Schlüssel nötig?)",
+        ));
     }
 
     let (header, body) = data.split_at(HEADER_LEN);
     let mut p = MAGIC_LEN;
+    let eph_slice = header
+        .get(p..p + X25519_LEN)
+        .ok_or(Error::Format("X25519-Header"))?;
     let mut eph = [0u8; X25519_LEN];
-    eph.copy_from_slice(&header[p..p + X25519_LEN]);
+    eph.copy_from_slice(eph_slice);
     p += X25519_LEN;
-    let ct_bytes = &header[p..p + MLKEM_CT_LEN];
+
+    let ct_bytes = header
+        .get(p..p + MLKEM_CT_LEN)
+        .ok_or(Error::Format("ML-KEM-Header"))?;
     p += MLKEM_CT_LEN;
-    let nonce = &header[p..p + NONCE_LEN];
+    let nonce = header
+        .get(p..p + NONCE_LEN)
+        .ok_or(Error::Format("Nonce-Header"))?;
 
     let eph_pk = XPublic::from(eph);
     let ss_x = sk.x.diffie_hellman(&eph_pk);
@@ -372,7 +390,8 @@ pub fn decrypt(sk: &SecretKey, data: &[u8]) -> Result<Zeroizing<Vec<u8>>, Error>
         return Err(Error::Decrypt);
     }
 
-    let ct = Ciphertext::<MlKem768>::try_from(ct_bytes).map_err(|_| Error::Format("KEM-Ciphertext"))?;
+    let ct =
+        Ciphertext::<MlKem768>::try_from(ct_bytes).map_err(|_| Error::Format("KEM-Ciphertext"))?;
     let ss_kem = sk.kem.decapsulate(&ct).map_err(|_| Error::Decrypt)?;
     let rpk = sk.public.to_bytes();
 
@@ -383,7 +402,7 @@ pub fn decrypt(sk: &SecretKey, data: &[u8]) -> Result<Zeroizing<Vec<u8>>, Error>
             eph_pk.as_bytes(),
             ct_bytes,
             &rpk,
-        );
+        )?;
         let cipher = XChaCha20Poly1305::new(Key::from_slice(&key[..]));
         return cipher
             .decrypt(XNonce::from_slice(nonce), Payload { msg: body, aad: header })
@@ -397,7 +416,7 @@ pub fn decrypt(sk: &SecretKey, data: &[u8]) -> Result<Zeroizing<Vec<u8>>, Error>
         eph_pk.as_bytes(),
         ct_bytes,
         &rpk,
-    );
+    )?;
     let cipher = XChaCha20Poly1305::new(Key::from_slice(&keys.aead_key[..]));
     let vk_inner = Zeroizing::new(
         cipher
@@ -407,14 +426,30 @@ pub fn decrypt(sk: &SecretKey, data: &[u8]) -> Result<Zeroizing<Vec<u8>>, Error>
     vkage::decrypt(&keys.vkage_key, &vk_inner).map_err(|_| Error::Decrypt)
 }
 
+/// Entschlüsselt ein `V-KAGE_outer( HDX_v2( plaintext ) )`-Paket mit optionalem [`ReplayTracker`].
+pub fn decrypt_with_vkage_checked(
+    sk: &SecretKey,
+    vk_outer: &VkageKey,
+    data: &[u8],
+    replay_tracker: Option<&mut ReplayTracker>,
+) -> Result<Zeroizing<Vec<u8>>, Error> {
+    let inner_hdx = match vkage::decrypt_checked(vk_outer, data, replay_tracker) {
+        Ok(pt) => pt,
+        Err(e @ (VkageError::ReplayDetected { .. } | VkageError::PadSliceAlreadyBurned { .. })) => {
+            return Err(Error::Vkage(e));
+        }
+        Err(_) => return Err(Error::Decrypt),
+    };
+    decrypt(sk, &inner_hdx)
+}
+
 /// Entschlüsselt ein doppelt geschütztes `V-KAGE_outer( HDX_v2( plaintext ) )`-Paket.
 pub fn decrypt_with_vkage(
     sk: &SecretKey,
     vk_outer: &VkageKey,
     data: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>, Error> {
-    let inner_hdx = vkage::decrypt(vk_outer, data).map_err(|_| Error::Decrypt)?;
-    decrypt(sk, &inner_hdx)
+    decrypt_with_vkage_checked(sk, vk_outer, data, None)
 }
 
 #[cfg(test)]
@@ -424,36 +459,51 @@ mod tests {
     #[test]
     fn roundtrip_cascade_v2() {
         let sk = SecretKey::generate();
-        let msg = b"Hallo aus der 768. Dimension + V-KAGE Tesserakt!";
+        let msg = b"Hallo aus der 768. Dimension + gehaertetem V-KAGE v2!";
         let c = encrypt(sk.public(), msg).unwrap();
         assert!(c.len() > msg.len() + OVERHEAD);
         assert_eq!(&decrypt(&sk, &c).unwrap()[..], msg);
     }
 
     #[test]
-    fn sovereign_outer_vkage_roundtrip_and_shannon_check() {
+    fn sovereign_outer_vkage_stateful_multi_message() {
         let sk = SecretKey::generate();
-        let msg = b"Selbst falls P = NP den Public Key knackt, steht V-KAGE obendrauf!";
-        let pad_needed = vkage_pad_needed_for_hdx(msg.len());
-        let vk = VkageKey::generate_with_pad(pad_needed);
+        let m1 = b"Erste Nachricht unter P=NP-Schutzschild";
+        let m2 = b"Zweite Nachricht mit automatisch fortgeschriebenem Pad-Offset!";
 
-        let c = encrypt_with_vkage(sk.public(), &vk, msg).unwrap();
-        // Äußeres Paket beginnt mit VKAGE01, verbirgt HDXMSG02 komplett
-        assert_eq!(&c[..7], b"VKAGE01");
+        let pad_needed = vkage_pad_needed_for_hdx(m1.len()) + vkage_pad_needed_for_hdx(m2.len());
+        let mut sender_vk = VkageKey::generate_with_pad(pad_needed);
+        sender_vk.set_strict_shannon(true);
+        let receiver_vk = sender_vk.clone();
 
-        // Ohne äußeren V-KAGE-Schlüssel ist das Paket für HDX allein unlesbar
-        assert!(decrypt(&sk, &c).is_err());
+        let c1 = encrypt_with_vkage_stateful(sk.public(), &mut sender_vk, m1).unwrap();
+        let off_after_1 = sender_vk.pad_cursor();
+        assert!(off_after_1 > 0);
 
-        // Falscher V-KAGE-Schlüssel scheitert trotz korrektem SecretKey
-        let wrong_vk = VkageKey::generate_with_pad(pad_needed);
+        let c2 = encrypt_with_vkage_stateful(sk.public(), &mut sender_vk, m2).unwrap();
+        assert!(sender_vk.pad_cursor() > off_after_1);
+        assert_eq!(sender_vk.generation(), 2);
+
+        // Beide Pakete nutzen disjunkte Shannon-Slices im äußeren Header
+        let h1 = vkage::parse_header(&c1).unwrap();
+        let h2 = vkage::parse_header(&c2).unwrap();
+        assert_eq!(h1.pad_offset, 0);
+        assert_eq!(h2.pad_offset, off_after_1);
+
+        let mut tracker = ReplayTracker::new();
+        assert_eq!(
+            &decrypt_with_vkage_checked(&sk, &receiver_vk, &c1, Some(&mut tracker)).unwrap()[..],
+            m1
+        );
+        assert_eq!(
+            &decrypt_with_vkage_checked(&sk, &receiver_vk, &c2, Some(&mut tracker)).unwrap()[..],
+            m2
+        );
+        // Replay wird abgelehnt
         assert!(matches!(
-            decrypt_with_vkage(&sk, &wrong_vk, &c),
-            Err(Error::Decrypt)
+            decrypt_with_vkage_checked(&sk, &receiver_vk, &c1, Some(&mut tracker)),
+            Err(Error::Vkage(VkageError::ReplayDetected { .. }))
         ));
-
-        // Richtige Kombination entschlüsselt exakt
-        let pt = decrypt_with_vkage(&sk, &vk, &c).unwrap();
-        assert_eq!(&pt[..], msg);
     }
 
     #[test]

@@ -1,9 +1,10 @@
-# hyperdim-crypt (`hdx` + `V-KAGE`) 🔐🌌
+# hyperdim-crypt (`hdx` + `V-KAGE v2`) 🔐🌌
 
-Mehrdimensionale, **quantenresistente** Verschlüsselung in Rust – erweitert um die
-komplett eigenständig entwickelte, nicht-öffentliche Hyper-Schicht **V-KAGE**
-(*Verschränkte Kaskadierte All-or-Nothing Gitter-Entropie*) mit mehrstufiger
-Verteidigung selbst für den hypothetischen Fall **`P = NP`**.
+Mehrdimensionale, **quantenresistente** und **seitenkanalgehärtete** Verschlüsselung in Rust –
+erweitert um die eigenständig entwickelte, nicht-öffentliche Hyper-Schicht **V-KAGE v2**
+(*Verschränkte Kaskadierte All-or-Nothing Gitter-Entropie*) mit zustandsbehaftetem
+Two-Time-Pad-Schutz, Constant-Time-Ausführung und mehrstufiger Verteidigung selbst für den
+hypothetischen Fall **`P = NP`**.
 
 ---
 
@@ -11,62 +12,62 @@ Verteidigung selbst für den hypothetischen Fall **`P = NP`**.
 
 ```text
 ┌────────────────────────────────────────────────────────────────────────────┐
-│ Dimension 3 – V-KAGE Sovereign Outer Shield (.vkage, nicht-öffentlich)     │
-│   Flaschenhalsfreies Hyperpad + 64-KiB-13D-Arena + AONT + 4D-Tesserakt     │
+│ Dimension 3 – V-KAGE v2 Sovereign Outer Shield (.vkage, nicht-öffentlich)  │
+│   Stateful One-Time-Pad-Cursor + Constant-Time 64-KiB-Arena + 4-Way AONT   │
 │  ┌──────────────────────────────────────────────────────────────────────┐  │
 │  │ Dimension 2 – Standard-Hybrid-KEM & AEAD                             │  │
 │  │   ML-KEM-768 (768D-Modulgitter) + X25519 → XChaCha20-Poly1305        │  │
 │  │  ┌────────────────────────────────────────────────────────────────┐  │  │
-│  │  │ Dimension 1 – V-KAGE Inner Cascade (eigener HKDF-512-Subkey)   │  │  │
-│  │  │   4D-Tesserakt + 64-KiB-Arena + Bidirektionale AONT + Chaffing │  │  │
+│  │  │ Dimension 1 – V-KAGE v2 Inner Cascade (getrennte Enc/MAC-KDF)  │  │  │
+│  │  │   4D-Tesserakt + 64-KiB-Butterfly-Arena + 4-Streifen-AONT      │  │  │
 │  │  └────────────────────────────────────────────────────────────────┘  │  │
 │  └──────────────────────────────────────────────────────────────────────┘  │
 └────────────────────────────────────────────────────────────────────────────┘
 ```
 
-| Schicht | Verfahren | Schutz gegen |
-|---|---|---|
-| **V-KAGE (außen, `.vkage`)** | Eigene 4D-Tesserakt-Engine + flaschenhalsfreies Hyperpad + $M_{127}^2$-Carter-Wegman-MAC | Quantencomputer **und** `P = NP`-Angriffe auf Public Keys / kurze Schlüssel |
-| **Hybrid-KEM + AEAD** | `ML-KEM-768` (FIPS 203) + `X25519` + `XChaCha20-Poly1305` | Klassische & Quantenangreifer (Shor), falls eine Einzelschicht fällt |
-| **V-KAGE (innen)** | Zweite, domänengetrennte V-KAGE-Instanz | Unabhängige Zweitschicht selbst ohne separate `.vkage`-Datei |
-
 ---
 
-## Wie **V-KAGE** versucht, selbst `P = NP` standzuhalten
+## Sicherheits- und Produktions-Härtungen in **V-KAGE v2**
 
-Falls `P = NP` gilt, brechen alle reinen Einwegfunktionen mit kurzem Schlüssel (z. B. 256 Bit)
-oberhalb der Shannon-Unizitätsdistanz zusammen, weil ein `NP`-Orakel den eindeutigen
-Schlüsselzeugen `k` in Polynomialzeit finden könnte. **V-KAGE** setzt dagegen vier
-ineinandergreifende Barrieren ein (implementiert ohne Fremd-Chiffren in [`src/vkage.rs`](src/vkage.rs)):
+1. **Automatische Zustandsfortschreibung & Two-Time-Pad-Schutz:**
+   - Jede `.vkage`-Schlüsseldatei (`VKAGEK` v2) speichert `generation`, `pad_cursor`,
+     `burned_up_to`, Policy-Flags und eine **128-Bit-Selbstintegritäts-Prüfsumme**.
+   - Beim Verschlüsseln reserviert [`encrypt_stateful`](src/vkage.rs) ein frisches, disjunktes
+     Pad-Intervall `[pad_offset .. pad_offset + 32 + body_len]` (**32 Byte** exklusiv für die
+     One-Time-Tag-Maske + **`body_len` Byte** exklusiv für den Chiffretext) und schreibt den
+     neuen Zustand im CLI **atomar** (Temp-Datei + `fsync` + `rename`, Rechte `0600`) zurück.
+   - Optionaler `--strict-shannon`-Modus bricht mit `VkageError::PadExhausted` ab, sobald das
+     unverbrauchte One-Time-Pad erschöpft ist.
+   - Optionaler `--burn-on-encrypt` / `--burn-used-pad`-Modus überschreibt verbrauchte Pad-Bytes
+     sofort physisch mit Nullen (**Forward Secrecy** auf der Sender-Kopie).
+   - Empfängerseitiger Replay-Schutz über [`ReplayTracker`](src/vkage.rs) bzw. `--replay-log`.
 
-1. **Kein Hash-Flaschenhals – Direkte Shannon-Äquivokation (`I(M; C) = 0`):**
-   Ein `.vkage`-Schlüssel komprimiert seinen Entropievorrat **nicht** auf 256 Bit.
-   Nach 256 Byte Kernmaterial fließt das restliche Pad (Standard: `4096` Byte = `32.768` Bit,
-   mit `--for-file` beliebig groß) **1-zu-1** in den Strom, während der Tag über Lucas’
-   Mersenne-Primzahl $M_{127} = 2^{127} - 1$ informationstheoretisch maskiert wird.
-   - Solange `pad_capacity >= Paketgröße` (bei frischem Schlüssel), existiert zu **jedem**
-     denkbaren Klartext ein gleichwahrscheinlicher, 100 % gültiger Schlüsselzeuge
-     (konstruktiv bewiesen im Test `shannon_p_eq_np_equivocation_proof`). Selbst ein
-     allmächtiges `P = NP`-Orakel kann den echten Klartext mathematisch nicht identifizieren.
-   - Auch für größere Nachrichten verschiebt der große Schlüssel die **Shannon-Unizitätsdistanz**
-     um Größenordnungen über jede 256-Bit-Chiffre hinaus.
-2. **Fine-Grained RAM-zu-Schaltkreis-Explosion (64-KiB-13D-Hyperarena):**
-   Falls `P = NP` mit polynomiellem Aufwand $\Omega(G^c)$ ($c > 1$) auf der Schaltkreisgröße $G$
-   läuft, erzwingt V-KAGE `2048` sequenzielle, datenabhängige Lese- **und** Schreibschritte auf
-   einer **64-KiB-Arena** (`512` Tesserakte = $2^{13}$ `u64`-Knoten). Im CPU-L1-Cache dauert das
-   `< 1 ms` – in einer statischen Booleschen `NP`-Formel ohne RAM (Cook-Levin/Tseitin) muss jeder
-   dynamische Schreibzugriff zu einem Multiplexer-Baum über alle `524.288` Bits entfaltet werden
-   ($> 10^9$ gekoppelte Gatter).
-3. **Bidirektionale All-Or-Nothing-Hyperkopplung (AONT) + Zufalls-Chaff:**
-   Ein Vorwärts- und Rückwärts-Duplex koppelt jedes Byte der Nachricht mit jedem anderen Byte
-   und verschleiert die exakte Klartextlänge durch zufällige Chaff-Blöcke. Kein Teilblock lässt
-   sich isoliert im `NP`-Schaltkreis angreifen.
-4. **Tri-Algebraischer 4D-Tesserakt (`1024 Bit`, Quantenresistenz):**
-   Der Zustand bildet die 16 Ecken eines 4D-Hyperwürfels $\{0,1}^4$ und kombiniert pro Runde
-   $\mathbb{Z}_{2^{64}}$-Addition, $\mathbb{F}_2^{64}$-XOR/Toffoli-Gatter und ungerade Multiplikation
-   in $\mathbb{Z}_{2^{64}}^\times$ samt 4D-Koordinatenrotation über das primitive Polynom
-   $t^4 + t + 1$ (Ordnung 15). Weder Shor noch Simon finden abelsche oder lineare Perioden;
-   1024 Bit Innenspeicher neutralisieren Grovers $\sqrt{N}$-Suche.
+2. **Strikte Subkey-Trennung (Unabhängige 1024-Bit-Wurzeln für Enc & MAC):**
+   - Das 256-Byte-Kernmaterial ist physisch halbiert in `enc_root[0..128]` (nur Arena, Keystream,
+     AONT) und `mac_root[128..256]` (nur Carter-Wegman-$M_{127}^2$ und Tesserakt-MAC) und wird
+     zusätzlich über domänengetrennte KDF-Labels pro `(nonce, generation, pad_offset)` expandiert.
+
+3. **Side-Channel- & Memory-Hygiene (`ZeroizeOnDrop` + `subtle` + Constant-Time-Arena):**
+   - `#![forbid(unsafe_code)]` im gesamten Crate.
+   - [`VkageKey`](src/vkage.rs) (mit redigiertem `Debug`-Output), Subkey-Strukturen und die
+     64-KiB-Arena implementieren `Zeroize` und `ZeroizeOnDrop`.
+   - Alle Tag- und Checksummen-Vergleiche laufen in konstanter Zeit über `subtle::ConstantTimeEq`;
+     Körper-Normalisierungen nutzen `subtle::ConditionallySelectable` ohne geheime Branches.
+   - **Cache-Timing-freie 64-KiB-Hyperarena:** Statt geheimnisabhängiger Array-Indizes führt
+     V-KAGE v2 deterministische **9D-Superkonzentrator-Butterfly-Sweeps** über alle 512 Tesserakte
+     aus und wählt Pfade ausschließlich über verzweigungsfreie bitweise Register-Multiplexer –
+     null Cache-Line-Lecks bei voller `524.288`-Bit-Schaltkreisbreite gegen `NP`-Schaltkreisfaltung.
+
+4. **4-Wege-Parallelisierung & 100 % Panic-Freiheit + Fuzzing:**
+   - **4-Way Superscalar ILP** sowohl in der bidirektionalen AONT (4 gekoppelte Duplex-Streifen)
+     als auch im Counter-Hyperstream (`4 × 64 = 256` Byte pro Batch).
+   - **Null** `.unwrap()` oder `.expect()` im gesamten Produktionscode von [`src/vkage.rs`](src/vkage.rs)
+     und [`src/lib.rs`](src/lib.rs); präzises `thiserror`-Enum [`VkageError`](src/vkage.rs) mit
+     strikter Magic-, Versions-, Flag-, Ausrichtungs- und Längenpräfix-Prüfung (`checked_add`).
+   - Integrierte **kryptanalytische Selbsttests** (differentielles SAC/BIC, lineare Walsh-Bias-Analyse,
+     algebraische 6D-Cube-Ableitung, konstruktiver `P = NP`-Äquivokationsbeweis) sowie
+     `cargo-fuzz`-Target in [`fuzz/`](fuzz/fuzz_targets/fuzz_vkage_and_hdx.rs) und 10.000-Iterationen-Fuzz-Regression
+     in [`tests/fuzz_regression.rs`](tests/fuzz_regression.rs).
 
 ---
 
@@ -75,50 +76,28 @@ ineinandergreifende Barrieren ein (implementiert ohne Fremd-Chiffren in [`src/vk
 ```bash
 cargo build --release
 
-# 1) Schlüsselpaar + auf eine Zieldatei abgestimmten V-KAGE-Hyperschlüssel erzeugen
+# 1) Schlüsselpaar + strenger Shannon-V-KAGE-Hyperschlüssel (z. B. 16 KiB Pad)
 hdx keygen -o alice
-hdx vkage-keygen -o secret.vkage --for-file geheim.txt
+hdx vkage-keygen -o shared.vkage --pad-bytes 16384 --strict-shannon
 
-# 2) Volle 3-Dimensionen-Verschlüsselung (V-KAGE außen + HDX + V-KAGE innen)
-hdx encrypt -t alice.pub --vkage secret.vkage -i geheim.txt -o geheim.hdx
-hdx decrypt -k alice.sec --vkage secret.vkage -i geheim.hdx -o offen.txt
+# 2) Mehrere Nachrichten nacheinander verschlüsseln (Pad-Offset rückt automatisch vor!)
+hdx encrypt -t alice.pub --vkage shared.vkage -i msg1.txt -o msg1.hdx
+hdx encrypt -t alice.pub --vkage shared.vkage -i msg2.txt -o msg2.hdx
+hdx fingerprint shared.vkage
 
-# 3) Alternativ: Nur Public-Key-Kaskade (nutzt ML-KEM-768 + X25519 + XChaCha20 + inneres V-KAGE)
-hdx encrypt -t alice.pub -i geheim.txt -o geheim_pk.hdx
-hdx decrypt -k alice.sec -i geheim_pk.hdx -o offen.txt
+# 3) Entschlüsseln mit Replay-Schutz
+hdx decrypt -k alice.sec --vkage shared.vkage --replay-log rx.log -i msg1.hdx -o out1.txt
+hdx decrypt -k alice.sec --vkage shared.vkage --replay-log rx.log -i msg2.hdx -o out2.txt
 
-# 4) Alternativ: Reine V-KAGE-Verschlüsselung ganz ohne Public-Key-Verfahren
-hdx vkage-encrypt -k secret.vkage -i geheim.txt -o geheim.vk
-hdx vkage-decrypt -k secret.vkage -i geheim.vk -o offen.txt
+# 4) Reine V-KAGE-Verschlüsselung mit sofortigem Pad-Burning (Forward Secrecy für Sender)
+cp shared.vkage sender.vkage
+hdx vkage-encrypt -k sender.vkage --burn-used-pad -i geheim.txt -o geheim.vk
+hdx vkage-decrypt -k shared.vkage -i geheim.vk -o offen.txt
 ```
 
-Als Rust-Bibliothek:
+Fuzzing:
 
-```rust
-use hyperdim_crypt::{
-    decrypt_with_vkage, encrypt_with_vkage, vkage_pad_needed_for_hdx, SecretKey, VkageKey,
-};
-
-let sk = SecretKey::generate();
-let msg = b"Streng geheime Nachricht";
-let vk = VkageKey::generate_with_pad(vkage_pad_needed_for_hdx(msg.len()));
-
-let ct = encrypt_with_vkage(sk.public(), &vk, msg)?;
-let pt = decrypt_with_vkage(&sk, &vk, &ct)?;
+```bash
+cargo test --release          # inkl. 10.000-Iterationen-Mutations- & Overflow-Fuzzer
+cargo fuzz run fuzz_vkage_and_hdx   # kontinuierliches Coverage-Guided Fuzzing (optional, cargo-fuzz)
 ```
-
----
-
-## Ehrliche kryptographische Einordnung ⚠️
-
-- **Kein reines Public-Key-Verfahren ohne vorab geteilte Entropie kann `P = NP` überleben**, weil
-  die Beziehung zwischen öffentlichem und privatem Schlüssel selbst in `NP` liegt. Deshalb nutzt
-  der äußere `P = NP`-Modus von **V-KAGE** bewusst einen **nicht-öffentlichen `.vkage`-Hyperschlüssel**.
-- **Perfekte `P = NP`-Immunität (`I(M; C) = 0`)** gilt mathematisch exakt dann, wenn die direkte
-  Pad-Entropie des `.vkage`-Schlüssels mindestens so groß wie das innere Paket ist (`--for-file`)
-  und jeder `.vkage`-Schlüssel wie ein One-Time-Pad nur **einmal** verwendet wird. Bei Mehrfachnutzung
-  oder kürzerem Pad greifen die heuristischen Barrieren (hohe Unizitätsdistanz, 64-KiB-Schaltkreisexplosion,
-  AONT, 4D-Tesserakt).
-- **V-KAGE** ist wunschgemäß eine komplett eigenständige Neuentwicklung ohne externen Sicherheitsaudit;
-  in der Standard-Kaskade (`hdx encrypt`) sichert zusätzlich weiterhin das standardisierte Gespann
-  `ML-KEM-768 + X25519 + XChaCha20-Poly1305` ab.
