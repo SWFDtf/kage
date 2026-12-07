@@ -1,4 +1,5 @@
 /target
+/demo
 *.sec
 *.hdx
 *.kage
