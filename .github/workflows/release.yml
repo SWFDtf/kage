@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release-Tag (z. B. v0.3.0)"
+        description: "Release-Tag (z. B. v0.4.0)"
         required: true
-        default: "v0.3.0"
+        default: "v0.4.0"
 
 permissions:
   contents: write
@@ -35,25 +35,24 @@ jobs:
             artifact: kage-macos-x86_64
             archive_ext: tar.gz
           - os: ubuntu-latest
-            target: x86_64-unknown-linux-musl
+            target: x86_64-unknown-linux-gnu
             artifact: kage-linux-x86_64
             archive_ext: tar.gz
-            apt_pkg: musl-tools
-          - os: ubuntu-latest
+            linux_deps: true
+          - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             artifact: kage-linux-aarch64
             archive_ext: tar.gz
-            apt_pkg: gcc-aarch64-linux-gnu
-            linker: aarch64-linux-gnu-gcc
+            linux_deps: true
 
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Linux cross-toolchain packages
-        if: matrix.apt_pkg != ''
+      - name: Install Linux desktop build packages
+        if: matrix.linux_deps == true
         run: |
           sudo apt-get update
-          sudo apt-get install -y ${{ matrix.apt_pkg }}
+          sudo apt-get install -y pkg-config libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxinerama-dev libwayland-dev libxkbcommon-dev libgl1-mesa-dev libegl1-mesa-dev
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -63,21 +62,21 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
-      - name: Build release binary
+      - name: Build release binary (GUI + CLI)
         shell: bash
-        env:
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: ${{ matrix.linker }}
         run: |
           cargo build --release --locked --bin kage --target ${{ matrix.target }}
 
-      - name: Smoke-test native binary --help
-        if: matrix.linker == '' && matrix.target != 'x86_64-apple-darwin'
+      - name: Smoke-test native binary (--help & headless GUI fallback)
+        if: matrix.target != 'x86_64-apple-darwin'
         shell: bash
         run: |
           if [ "${{ runner.os }}" = "Windows" ]; then
             ./target/${{ matrix.target }}/release/kage.exe --help
+            ./target/${{ matrix.target }}/release/kage.exe sign --help
           else
             ./target/${{ matrix.target }}/release/kage --help
+            ./target/${{ matrix.target }}/release/kage sign --help
           fi
 
       - name: Package archive (Unix tar.gz)
@@ -129,6 +128,6 @@ jobs:
             gh release upload "$TAG_NAME" artifacts/* --clobber
           else
             gh release create "$TAG_NAME" artifacts/* \
-              --title "KAGE $TAG_NAME – Cross-Platform Quantum-Resistant CLI (Windows, macOS, Linux)" \
+              --title "KAGE $TAG_NAME – Quantum-Resistant GUI & CLI + 3-Layer Signatures (Windows, macOS, Linux)" \
               --generate-notes
           fi

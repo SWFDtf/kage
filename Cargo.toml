@@ -1,13 +1,13 @@
 [package]
 name = "kage"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
-description = "KAGE – Mehrdimensionale, quantenresistente CLI-Verschlüsselung mit eigener V-KAGE-v2-Hyperdimension (P=NP-Schutzschild + ML-KEM-768 + X25519)"
+description = "KAGE – Mehrdimensionale, quantenresistente Verschlüsselung & Signatur mit GUI & CLI (ML-KEM-768 + ML-DSA-65 + X25519 + Ed25519 + V-KAGE v2)"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/SWFDtf/kage"
 readme = "README.md"
-keywords = ["cryptography", "post-quantum", "ml-kem", "encryption", "cli"]
-categories = ["command-line-utilities", "cryptography"]
+keywords = ["cryptography", "post-quantum", "ml-kem", "ml-dsa", "gui"]
+categories = ["command-line-utilities", "cryptography", "gui"]
 
 [lib]
 name = "hyperdim_crypt"
@@ -19,7 +19,9 @@ path = "src/main.rs"
 
 [dependencies]
 ml-kem = "0.2"
+fips204 = { version = "0.5", default-features = false, features = ["default-rng", "ml-dsa-65"] }
 x25519-dalek = { version = "2", features = ["static_secrets"] }
+ed25519-dalek = { version = "2.1", features = ["rand_core", "zeroize"] }
 chacha20poly1305 = "0.10"
 hkdf = "0.12"
 sha2 = "0.10"
@@ -28,6 +30,8 @@ subtle = "2"
 zeroize = { version = "1", features = ["derive"] }
 clap = { version = "4", features = ["derive"] }
 thiserror = "1"
+eframe = { version = "0.38", default-features = false, features = ["clipboard", "default_fonts", "glow", "wayland", "x11"] }
+rfd = "0.18"
 
 [profile.release]
 lto = true
