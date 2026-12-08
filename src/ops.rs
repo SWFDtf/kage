@@ -97,8 +97,8 @@ pub fn append_replay_entry(path: &Path, generation: u64, pad_offset: u64) -> std
     writeln!(f, "{generation}:{pad_offset}")
 }
 
-/// Prüft, ob auf dem aktuellen System eine grafische Desktop-Umgebung verfügbar ist
-/// (verhindert Abstürze auf Headless-SSH-Linux-Servern und erlaubt sauberen `--help`-Fallback).
+/// Prüft, ob auf dem aktuellen System eine grafische Desktop-Umgebung verfügbar ist.
+#[cfg(feature = "desktop-gui")]
 pub fn has_graphical_display() -> bool {
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     {

@@ -11,8 +11,10 @@
 //! 4. **ML-DSA-65** (NIST FIPS 204 Post-Quanten-Gitter-Signatur)
 //! 5. **VKAGE-HTSS** (Eigene zustandslose 4D-Tesserakt-Hypertree-Hashsignatur)
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
+#[cfg(feature = "android-jni")]
+pub mod android_jni;
 pub mod armor;
 pub mod vkage;
 pub mod vksig;

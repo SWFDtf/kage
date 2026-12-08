@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "desktop-gui")]
 mod gui;
 mod ops;
 
@@ -19,7 +20,7 @@ use hyperdim_crypt::{
 use zeroize::Zeroizing;
 
 use crate::ops::{
-    append_replay_entry, has_graphical_display, load_replay_tracker, read_binary_or_armored,
+    append_replay_entry, load_replay_tracker, read_binary_or_armored,
     write_secret_atomic_update, write_secret_new,
 };
 
@@ -163,7 +164,7 @@ enum Cmd {
         /// Zu signierende Eingabedatei
         #[arg(short, long, value_name = "EINGABE")]
         input: PathBuf,
-        /// Ausgabepfad (Standard: <EINGABE>.sig bzw. <EINGABE>.ksig bei --attached)
+        /// Ausgabepfad (Standard: `<EINGABE>.sig` bzw. `<EINGABE>.ksig` bei `--attached`)
         #[arg(short, long, value_name = "AUSGABE")]
         output: Option<PathBuf>,
     },
@@ -272,13 +273,25 @@ fn write_output_maybe_armored(
 }
 
 fn launch_gui_or_fallback_help() -> Result<(), Box<dyn std::error::Error>> {
-    if !has_graphical_display() {
+    #[cfg(feature = "desktop-gui")]
+    {
+        if !crate::ops::has_graphical_display() {
+            let mut cmd = Cli::command();
+            cmd.print_help()?;
+            println!(
+                "\n\nℹ️ Kein grafisches Display erkannt (Headless/SSH) – zeige CLI-Hilfe statt GUI."
+            );
+            return Ok(());
+        }
+        return gui::run_gui();
+    }
+    #[cfg(not(feature = "desktop-gui"))]
+    {
         let mut cmd = Cli::command();
         cmd.print_help()?;
-        println!("\n\nℹ️ Kein grafisches Display erkannt (Headless/SSH) – zeige CLI-Hilfe statt GUI.");
-        return Ok(());
+        println!("\n\nℹ️ Dieses Binary wurde als reines CLI (ohne Desktop-GUI, z. B. für Android/Termux) gebaut.");
+        Ok(())
     }
-    gui::run_gui()
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {

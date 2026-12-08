@@ -27,6 +27,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Run full test & 10k-mutation fuzz suite
         run: cargo test --release --locked
+      - name: Check headless CLI & Android JNI feature builds
+        run: |
+          cargo check --no-default-features --bin kage --locked
+          cargo check --no-default-features --features android-jni --lib --locked
       - name: Verify kage --help and kage sign --help
         run: |
           cargo run --release --locked --bin kage -- --help

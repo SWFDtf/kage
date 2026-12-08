@@ -1396,7 +1396,7 @@ dependencies = [
 
 [[package]]
 name = "kage"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "chacha20poly1305",
  "clap",
@@ -1404,6 +1404,7 @@ dependencies = [
  "eframe",
  "fips204",
  "hkdf",
+ "jni",
  "ml-kem",
  "rand",
  "rfd",
